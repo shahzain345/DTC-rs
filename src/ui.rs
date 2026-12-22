@@ -114,6 +114,9 @@ impl Root {
             Some(h) => (h.status(), h.stats.snapshot()),
             None => (String::new(), self.stats),
         };
+        if status == "DONE" {
+            self.handle = None;
+        }
         if rows_changed || rev_changed || status != self.status || stats != self.stats {
             self.status = status;
             self.stats = stats;
