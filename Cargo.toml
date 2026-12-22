@@ -1,0 +1,28 @@
+[package]
+name = "cratex-checker"
+version = "1.0.0"
+edition = "2021"
+description = "Cratex Checker - native Rust Discord token checker (GPUI)"
+
+[[bin]]
+name = "cratex-checker"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "da7b8f2939be4102b2ec99e67a6fadb61b2eb1e5" }
+wreq = { version = "6.0.0-rc.31", features = ["json", "query", "cookies", "gzip", "brotli", "deflate", "zstd", "charset"] }
+wreq-util = "3.0.0-rc.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+indexmap = "2"
+base64 = "0.22"
+rand = "0.8"
+uuid = { version = "1", features = ["v4"] }
+anyhow = "1"
+time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
+regex = "1"
+image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg"] }
+
+[profile.dev]
+opt-level = 0

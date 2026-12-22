@@ -1,0 +1,5 @@
+/target
+/dist
+*.txt
+checker-rs.json
+.DS_Store
