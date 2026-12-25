@@ -1,59 +1,34 @@
 use anyhow::{anyhow, Result};
 use indexmap::IndexMap;
-use wreq::header::{HeaderMap, HeaderName, HeaderValue, OrigHeaderMap};
+use std::sync::Arc;
+use wreq::cookie::Jar;
+use wreq::header::{HeaderMap, HeaderName, HeaderValue, SET_COOKIE};
 use wreq::{Client, Emulation, IntoEmulation, Proxy};
 use wreq_util::{Emulation as EmulationPreset, Platform, Profile};
 
-const HEADER_ORDER: &[&str] = &[
-    "sec-ch-ua",
-    "sec-ch-ua-mobile",
-    "sec-ch-ua-platform",
-    "upgrade-insecure-requests",
-    "accept",
-    "sec-fetch-site",
-    "sec-fetch-mode",
-    "sec-fetch-user",
-    "sec-fetch-dest",
-    "accept-encoding",
-    "accept-language",
-    "priority",
-    "authorization",
-    "content-type",
-    "origin",
-    "referer",
-    "user-agent",
-    "x-debug-options",
-    "x-discord-locale",
-    "x-discord-timezone",
-    "x-fingerprint",
-    "x-super-properties",
-];
-
 fn emulation() -> Emulation {
-    let mut emu = EmulationPreset::builder()
-        .profile(Profile::Chrome149)
+    // Chrome 131 — NOT a newer profile. Verified empirically against
+    // discord.com's Cloudflare (direct, no proxy): Chrome 132+ profiles in
+    // wreq-util (which switched to CURVES_3 / X25519MLKEM768 + http2_options!(3))
+    // get 403 "internal network error" code 40333, while Chrome 131 and below
+    // return a clean 401. curl, Python tls_client, Firefox/Safari/Edge profiles
+    // all pass too — it is specifically wreq's v132+ Chrome fingerprint that
+    // Cloudflare blocks. Chrome 131 is the newest profile that passes.
+    //
+    // We also do NOT override `orig_headers`: forcing a custom header order
+    // produces a non-Chrome HTTP/2 HEADERS frame that mismatches the TLS
+    // fingerprint. Let the profile emit Chrome's natural header order.
+    EmulationPreset::builder()
+        .profile(Profile::Chrome131)
         .platform(Platform::Windows)
         .build()
-        .into_emulation();
-    if let Some(tls) = emu.tls_options.as_mut() {
-        tls.pre_shared_key = false;
-    }
-    if let Some(h2) = emu.http2_options.as_mut() {
-        let jitter: i64 = if rand::random::<bool>() { 1 } else { -1 };
-        h2.initial_conn_window_size = (h2.initial_conn_window_size as i64 + jitter).max(0) as u32;
-    }
-
-    let mut order = OrigHeaderMap::new();
-    for name in HEADER_ORDER {
-        order.insert(*name);
-    }
-    emu.orig_headers = order;
-    emu
+        .into_emulation()
 }
 
 pub struct HttpResponse {
     pub status: u16,
     pub body: String,
+    pub set_cookie_names: Vec<String>,
 }
 
 impl HttpResponse {
@@ -65,11 +40,17 @@ impl HttpResponse {
 #[derive(Clone)]
 pub struct HttpClient {
     inner: Client,
+    cookies: Arc<Jar>,
 }
 
 impl HttpClient {
     pub fn new(proxy: Option<&str>) -> Result<Self> {
-        let mut builder = Client::builder().emulation(emulation());
+        // A cookie jar mirrors the Python tls_client session: cookies Discord
+        // sets on the first request (e.g. __cf_bm) are carried on the next.
+        let cookies = Arc::new(Jar::default());
+        let mut builder = Client::builder()
+            .emulation(emulation())
+            .cookie_provider(cookies.clone());
 
         if let Some(proxy) = proxy.map(str::trim).filter(|p| !p.is_empty()) {
             let url = if proxy.starts_with("http") {
@@ -81,7 +62,15 @@ impl HttpClient {
         }
         Ok(Self {
             inner: builder.build()?,
+            cookies,
         })
+    }
+
+    pub fn cookie_names_for(&self, url: &str) -> Vec<String> {
+        self.cookies
+            .matches(url)
+            .map(|cookie| cookie.name().to_string())
+            .collect()
     }
 
     fn header_map(headers: &IndexMap<String, String>) -> Result<HeaderMap> {
@@ -102,8 +91,11 @@ impl HttpClient {
             .send()
             .await?;
         let status = resp.status().as_u16();
+        let set_cookie_names = resp.headers().get_all(SET_COOKIE).iter().filter_map(|value| {
+            value.to_str().ok()?.split_once('=').map(|(name, _)| name.trim().to_string())
+        }).collect();
         let body = resp.text().await?;
-        Ok(HttpResponse { status, body })
+        Ok(HttpResponse { status, body, set_cookie_names })
     }
 
     pub async fn post_json(
@@ -120,7 +112,10 @@ impl HttpClient {
             .send()
             .await?;
         let status = resp.status().as_u16();
+        let set_cookie_names = resp.headers().get_all(SET_COOKIE).iter().filter_map(|value| {
+            value.to_str().ok()?.split_once('=').map(|(name, _)| name.trim().to_string())
+        }).collect();
         let text = resp.text().await?;
-        Ok(HttpResponse { status, body: text })
+        Ok(HttpResponse { status, body: text, set_cookie_names })
     }
 }

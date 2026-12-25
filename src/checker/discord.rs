@@ -77,23 +77,6 @@ fn days_to_ymd(days: u64) -> (u64, u64, u64) {
     (y, m, d)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TokenStatus {
-    Valid,
-    Locked,
-    Invalid,
-}
-
-impl std::fmt::Display for TokenStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TokenStatus::Valid => write!(f, "VALID"),
-            TokenStatus::Locked => write!(f, "LOCKED"),
-            TokenStatus::Invalid => write!(f, "INVALID"),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct TokenInfo {
     pub status: String,
@@ -142,63 +125,91 @@ impl TokenInfo {
 
 pub struct RetryableError(pub String);
 
+/// Pulls the Discord token out of an input line in any of these shapes:
+/// `token`, `email:pass:token`, or `email:pass:token:email_pass`. The token is
+/// the colon-separated field matching Discord's token shape (three base64url
+/// segments, or an `mfa.` token); if none matches, fall back to the last field.
+fn extract_token(line: &str) -> &str {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"^(?:mfa\.[\w-]{20,}|[\w-]{20,}\.[\w-]{5,}\.[\w-]{20,})$").unwrap()
+    });
+    let line = line.trim();
+    line.split(':')
+        .map(str::trim)
+        .find(|p| re.is_match(p))
+        .or_else(|| line.split(':').map(str::trim).last())
+        .unwrap_or(line)
+}
+
 pub async fn check_token(
     full_token: &str,
     proxy: Option<&str>,
     checks: &crate::config::Checks,
+    _log: &crate::log::Logger,
+    _show_cookie_names: bool,
 ) -> Result<TokenInfo, RetryableError> {
-    let parts: Vec<&str> = full_token.split(':').collect();
-    let token = parts.last().map(|s| s.trim()).unwrap_or(full_token.trim());
+    let token = extract_token(full_token);
 
-    let mut identity = Identity::random();
+    let identity = Identity::stable();
     let http = HttpClient::new(proxy).map_err(|e| RetryableError(format!("client error: {e}")))?;
-    // Live client build number (cached per-domain for 30min) so x-super-properties
-    // carries a realistic value, mirroring tucans' BUILD_NUM fetch.
-    identity.refresh_build_number(&http).await;
 
-    let headers = identity.authed_headers(token);
+    // Go straight to the API, exactly like the proven Python checker: a clean
+    // Chrome TLS fingerprint + minimal headers. No cookie priming or build-number
+    // scraping — those extra requests only add surface area for a 403.
     let api = identity.api_base();
-
-    let gate = http
-        .get(&format!("{api}/users/@me/affinities/guilds"), &headers)
-        .await
-        .map_err(|e| RetryableError(format!("request error: {e}")))?;
-
-    let status = match gate.status {
-        403 => TokenStatus::Locked,
-        401 => TokenStatus::Invalid,
-        s if (200..300).contains(&s) => TokenStatus::Valid,
-        429 | 500..=599 => return Err(RetryableError(format!("HTTP {}", gate.status))),
-        s => {
-            return Ok(TokenInfo {
-                status: format!("HTTP {s}"),
-                ..Default::default()
-            })
-        }
-    };
-
-    if status == TokenStatus::Invalid {
-        return Ok(TokenInfo {
-            status: "INVALID".into(),
-            ..Default::default()
-        });
-    }
+    let headers = identity.authed_headers(token);
 
     let me_resp = http
         .get(&format!("{api}/users/@me"), &headers)
         .await
         .map_err(|e| RetryableError(format!("profile error: {e}")))?;
 
-    if me_resp.status != 200 {
+    if me_resp.status == 401 {
+        return Ok(TokenInfo {
+            status: "INVALID".into(),
+            ..Default::default()
+        });
+    }
+    if me_resp.status == 403 {
+        let detail = me_resp.json();
+        // Discord's 40002 code specifically means account verification is
+        // required. A generic 403 can also mean a request/client rejection.
+        return Ok(TokenInfo {
+            status: if detail["code"].as_i64() == Some(40002) {
+                "LOCKED".into()
+            } else if detail["code"].as_i64() == Some(40333) {
+                "HTTP 403 (Cloudflare blocked request; code 40333)".into()
+            } else {
+                format!(
+                    "HTTP 403 (code {}, message {})",
+                    detail["code"],
+                    detail["message"].as_str().unwrap_or("unknown")
+                )
+            },
+            ..Default::default()
+        });
+    }
+    if me_resp.status == 429 || (500..=599).contains(&me_resp.status) {
+        let detail = me_resp.json();
         return Err(RetryableError(format!(
-            "{status} but /users/@me was {}",
-            me_resp.status
+            "/users/@me HTTP {} (code {}, message {})",
+            me_resp.status,
+            detail["code"],
+            detail["message"].as_str().unwrap_or("unknown")
         )));
+    }
+    if me_resp.status != 200 {
+        return Ok(TokenInfo {
+            status: format!("HTTP {}", me_resp.status),
+            ..Default::default()
+        });
     }
 
     let me = me_resp.json();
     if me.is_null() {
-        return Err(RetryableError(format!("{status} but profile was empty")));
+        return Err(RetryableError("/users/@me profile was empty".into()));
     }
 
     let uid = me["id"].as_str().unwrap_or("").to_string();
@@ -206,7 +217,7 @@ pub async fn check_token(
     let flags = me["public_flags"].as_u64().unwrap_or(0);
 
     let mut info = TokenInfo {
-        status: status.to_string(),
+        status: "VALID".into(),
         id: uid.clone(),
         username: me["username"].as_str().unwrap_or("").to_string(),
         display_name: me["global_name"]

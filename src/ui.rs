@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -114,9 +115,6 @@ impl Root {
             Some(h) => (h.status(), h.stats.snapshot()),
             None => (String::new(), self.stats),
         };
-        if status == "DONE" {
-            self.handle = None;
-        }
         if rows_changed || rev_changed || status != self.status || stats != self.stats {
             self.status = status;
             self.stats = stats;
@@ -163,11 +161,7 @@ impl Root {
 
     fn append_tokens_text(&mut self, text: &str, src: &str, cx: &mut Context<Self>) {
         let before = self.tokens.len();
-        for t in parse_lines(text) {
-            if !self.tokens.contains(&t) {
-                self.tokens.push(t);
-            }
-        }
+        merge_lines(&mut self.tokens, text);
         self.log.info(format!(
             "added {} token(s) from {src} ({} total)",
             self.tokens.len() - before,
@@ -946,11 +940,41 @@ impl Root {
 }
 
 fn parse_lines(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
     text.lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| l.to_string())
+        .filter_map(|l| {
+            let value = l.to_string();
+            seen.insert(value.clone()).then_some(value)
+        })
         .collect()
+}
+
+fn merge_lines(existing: &mut Vec<String>, text: &str) {
+    let mut seen: HashSet<String> = existing.iter().cloned().collect();
+    for line in parse_lines(text) {
+        if seen.insert(line.clone()) {
+            existing.push(line);
+        }
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::{merge_lines, parse_lines};
+
+    #[test]
+    fn trims_and_deduplicates_in_input_order() {
+        assert_eq!(parse_lines(" a \n# comment\nb\na\n\n"), ["a", "b"]);
+    }
+
+    #[test]
+    fn merges_without_repeating_existing_lines() {
+        let mut lines = vec!["a".to_string()];
+        merge_lines(&mut lines, "a\nb\nb\nc\n");
+        assert_eq!(lines, ["a", "b", "c"]);
+    }
 }
 
 fn clipboard_text(cx: &mut Context<Root>) -> Option<String> {

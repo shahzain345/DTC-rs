@@ -267,7 +267,7 @@ async fn process(
     handle: RunHandle,
     results: ResultStore,
 ) {
-    let short: String = full_token.chars().take(24).collect();
+    let short = short_tok(&full_token);
     let mut attempt = 0usize;
 
     loop {
@@ -277,7 +277,8 @@ async fn process(
         attempt += 1;
         let proxy = pick_proxy(&proxies);
 
-        match check_token(&full_token, proxy.as_deref(), &cfg.checks).await {
+        let show_cookie_names = handle.stats.total.load(Ordering::Relaxed) <= 10;
+        match check_token(&full_token, proxy.as_deref(), &cfg.checks, &log, show_cookie_names).await {
             Ok(info) => {
                 // Push the row immediately (avatar fills in after), then fetch the
                 // avatar in the background so the table stays responsive.
@@ -301,7 +302,7 @@ async fn process(
             Err(RetryableError(msg)) => {
                 let cap = cfg.retry.max_attempts;
                 if cap != 0 && attempt >= cap {
-                    log.error(format!("{short}… gave up after {attempt}: {msg}"));
+                    log.error(format!("{short} gave up after {attempt}: {msg}"));
                     handle.stats.errors.fetch_add(1, Ordering::Relaxed);
                     handle.stats.done.fetch_add(1, Ordering::Relaxed);
                     return;
@@ -310,7 +311,7 @@ async fn process(
                     * 2f64.powi((attempt - 1).min(6) as i32))
                 .min(cfg.retry.max_backoff_s);
                 log.warn(format!(
-                    "{short}… {msg} — retry {} with fresh proxy in {delay:.0}s",
+                    "{short} {msg} — retry {} with fresh proxy in {delay:.0}s",
                     attempt + 1
                 ));
                 if delay > 0.0 {
@@ -458,6 +459,8 @@ fn na(v: i64) -> String {
 }
 
 fn short_tok(t: &str) -> String {
-    let s: String = t.chars().take(28).collect();
-    format!("{s}…")
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    t.hash(&mut hasher);
+    format!("input-{:016x}", hasher.finish())
 }
